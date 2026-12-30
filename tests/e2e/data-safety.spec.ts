@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { waitForStoredState } from './helpers/storage';
 
 const storageKey = 'shadow.appState.v1';
 
@@ -54,7 +55,8 @@ test('updates type defaults for new events without altering saved event snapshot
   await page.getByLabel('일정 유형').selectOption('hospital');
   await page.getByLabel('교통비').fill('4000');
   await page.getByRole('button', { name: '일정 만들기', exact: true }).click();
-  const original = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).events[0], storageKey);
+  const { state: created } = await waitForStoredState(page, (state) => state.events.length === 1 && state.events[0].title === '스냅샷 병원 일정' && state.events[0].cost.transportWon === 4000);
+  const original = created.events[0];
 
   await page.getByRole('button', { name: '일정 유형', exact: true }).click();
   const hospital = page.getByRole('article').filter({ has: page.getByText('병원', { exact: true }) });
@@ -65,6 +67,7 @@ test('updates type defaults for new events without altering saved event snapshot
   await page.getByLabel('교통비').fill('9000');
   await page.getByRole('button', { name: '저장', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('유형을 저장했습니다');
+  await waitForStoredState(page, (state) => state.eventTypes.some((type) => type.id === 'hospital' && type.travelMinutes === 60 && type.transportCostWon === 9000));
   await page.getByRole('button', { name: '일정 유형 패널 닫기' }).click();
   await page.reload();
   expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).events[0], storageKey)).toEqual(original);
@@ -125,6 +128,7 @@ test('preserves an event ending at 24:00 across editing and reload', async ({ pa
   await expect(page.getByLabel('종료', { exact: true })).toBeDisabled();
   await expect(page.getByLabel('종료', { exact: true })).toHaveValue('00:00');
   await page.getByRole('button', { name: '변경 저장', exact: true }).click();
+  await waitForStoredState(page, (state) => state.events.some((event) => event.title === '자정 종료 일정' && event.endMinute === 1440));
   await page.reload();
   await expect(block).toContainText('23:00 — 24:00');
   expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).events[0].endMinute, storageKey)).toBe(1440);

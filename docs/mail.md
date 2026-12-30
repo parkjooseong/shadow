@@ -18,13 +18,15 @@ Keep actual credentials in a protected local environment file or secret manager.
 
 An absent mode does not infer SMTP from other variables. Invalid explicit settings fail startup. Disabled mode reports `available:false` and refuses `send`; callers must show that verification/recovery email is unavailable rather than claim a message was sent.
 
-SMTP credentials must belong to a server that permits the configured sender and supports AUTH PLAIN or AUTH LOGIN over TLS. Only one connection and one recipient are used per message. This minimal implementation deliberately excludes OAuth SMTP, SASL mechanisms other than PLAIN/LOGIN, internationalized mailbox addresses, HTML, attachments, bulk sending, connection pooling, delivery queues, and automatic retries.
+SMTP credentials must belong to a server that permits the configured sender and supports AUTH PLAIN or AUTH LOGIN over TLS. Only one connection and one recipient are used per message. This minimal implementation deliberately excludes OAuth SMTP, SASL mechanisms other than PLAIN/LOGIN, internationalized mailbox addresses, HTML, attachments, bulk sending, connection pooling, durable delivery queues, and automatic retries.
 
 ## Transport protections
 
 Implicit TLS negotiates encryption before the greeting. STARTTLS requires the advertised extension and a successful upgrade; pre-upgrade capabilities are discarded and EHLO is repeated before authentication. Both paths require TLS 1.2 or later, certificate-chain verification, and hostname matching. There is no option to disable certificate verification. This follows the [STARTTLS state-reset rules](https://www.rfc-editor.org/info/rfc3207/) and [authentication over verified TLS requirements](https://www.rfc-editor.org/info/rfc4954/), using [Node 24 TLS APIs](https://nodejs.org/download/release/latest-v24.x/docs/api/tls.html).
 
-Connections and individual replies have a 10-second deadline; the complete send has a 30-second deadline. Replies are bounded to 512 bytes per line, 32 lines/16 KiB per reply, and 64 KiB per connection. The line limit follows [SMTP reply limits](https://www.rfc-editor.org/info/rfc5321/). Four sends may run concurrently; additional sends fail explicitly instead of queueing sensitive messages in memory indefinitely.
+Connections and individual replies have a 10-second deadline; the complete send has a 30-second deadline. Replies are bounded to 512 bytes per line, 32 lines/16 KiB per reply, and 64 KiB per connection. The line limit follows [SMTP reply limits](https://www.rfc-editor.org/info/rfc5321/). The HTTP application runs four sends concurrently and queues additional accepted jobs in FIFO order, with a hard limit of 100 active plus waiting jobs. A fifth request is not silently lost to the transport's four-send limit. Saturated queues return an explicit busy response; email-based rate limits still apply.
+
+The queue is bounded and in memory, not a durable delivery service. During graceful shutdown, new requests are rejected, waiting jobs are cancelled before issuing tokens, and the current four sends may finish within their transport deadline. Users whose waiting messages were cancelled must request a new link after restart. An accepted HTTP request does not guarantee delivery across a process crash or shutdown. Password-change notifications use the same queue and are best effort; this never rolls back a completed password change.
 
 Recipient addresses and headers reject CR/LF injection. Subjects are UTF-8 encoded words and plain-text bodies use MIME base64 with 76-character lines. Source bodies are limited to 100,000 UTF-8 bytes. Provider responses, credentials, recipient addresses, message bodies, and account-action links never appear in module errors or logs.
 
@@ -42,6 +44,7 @@ Open the local `.eml` in a trusted mail reader to inspect a test account-action 
 
 ```bash
 node --test server/mail.test.mjs
+node --test server/request-boundaries.test.mjs
 ```
 
 The tests mock Node TCP/TLS sockets, exercise fragmented SMTP replies and full command ordering, and create real development outbox files in isolated temporary directories. No real provider, recipient, or external SMTP server is contacted. They verify configured certificate checks, fail-closed STARTTLS, bounded input/replies/time/concurrency, MIME round trips, safe errors, and private exclusive outbox creation. They do not establish real certificate handshakes or deliverability for a configured provider.

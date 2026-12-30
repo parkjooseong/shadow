@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { waitForStoredState } from './helpers/storage';
 
 test.beforeEach(async ({ page }) => { await page.clock.setFixedTime(new Date('2026-09-07T00:00:00Z')); });
 
@@ -80,7 +81,7 @@ test('JSON and ICS download, restore, import and malformed data preservation', a
   await draft(page, '백업 일정');
   await page.getByLabel('교통비').fill('4000');
   await page.getByRole('button', { name: '일정 만들기', exact: true }).click();
-  const original = await page.evaluate(() => localStorage.getItem('shadow.appState.v1')!);
+  const { raw: original } = await waitForStoredState(page, (state) => state.events.length === 1 && state.events[0].title === '백업 일정' && state.events[0].cost.transportWon === 4000);
   await page.getByRole('button', { name: '백업·ICS' }).click();
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'JSON 백업 다운로드' }).click();
@@ -92,6 +93,7 @@ test('JSON and ICS download, restore, import and malformed data preservation', a
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByLabel('JSON 백업 복원').setInputFiles({ name: 'backup.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(json)) });
   await expect(page.getByText('백업을 복원했습니다.')).toBeVisible();
+  await waitForStoredState(page, (state) => state.events.length === 1 && state.events[0].title === '복원 완료');
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByLabel('ICS 가져오기').setInputFiles({ name: 'external.ics', mimeType: 'text/calendar', buffer: Buffer.from('BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:external-1\r\nDTSTART:20260907T090000\r\nDTEND:20260907T100000\r\nSUMMARY:외부 약속\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n') });
   await expect(page.getByRole('status').filter({ hasText: '1개를 가져왔습니다' })).toBeVisible();
@@ -120,6 +122,7 @@ test('account, cloud roundtrip, public read-only share and revoke use the real s
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByRole('button', { name: '서버 데이터 가져오기' }).click();
   await expect(page.getByText('서버 캘린더를 가져왔습니다.')).toBeVisible();
+  await waitForStoredState(page, (state) => state.events.length === 1 && state.events[0].title === '서버에 보관');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('shadow.appState.v1')!).events[0].title)).toBe('서버에 보관');
   page.once('dialog', (dialog) => dialog.accept());
   await page.getByRole('button', { name: /공유 링크 만들기/ }).click();

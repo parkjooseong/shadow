@@ -16,6 +16,7 @@ COPY --chown=node:node server ./server
 COPY --chown=node:node src/domain ./src/domain
 COPY --chown=node:node src/services/interchange.ts ./src/services/interchange.ts
 COPY --chown=node:node scripts/backup.mjs ./scripts/backup.mjs
+COPY --chown=node:node scripts/preflight.mjs ./scripts/preflight.mjs
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 EXPOSE 8787

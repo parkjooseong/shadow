@@ -30,6 +30,13 @@ describe('calendar layout', () => {
     expect(result.map(({ laneCount }) => laneCount)).toEqual([2, 2]);
   });
 
+  it('accounts for the minimum hit area at each zoom without changing actual conflicts', () => {
+    const events = [appointment('a', 900, 910), appointment('b', 930, 940)];
+    expect(layoutDay(events, '2026-09-07', 34).map((item) => item.laneCount)).toEqual([2, 2]);
+    expect(layoutDay(events, '2026-09-07', 136).map((item) => item.laneCount)).toEqual([1, 1]);
+    expect(summarizeVisibleConflicts(events, ['2026-09-07']).overlapMinutes).toBe(0);
+  });
+
   it('includes after-midnight shadows even if their main event is on the preceding day', () => {
     const late = appointment('late', 1380, 1440, { shadow: { preparationMinutes: 0, outboundTravelMinutes: 0, returnTravelMinutes: 40, recoveryMinutes: 30 } });
     expect(layoutDay([late], '2026-09-08')[0].segments.map((segment) => segment.kind)).toEqual(['return', 'recovery']);

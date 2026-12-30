@@ -106,7 +106,26 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
   const authAttempts = new Map();
   const mailAttempts = new Map();
   const pendingMail = new Set();
+  const mailQueue = [];
+  let activeMail = 0;
+  let mailPumpScheduled = false;
+  let mailStopping = false;
   let activePasswordChecks = 0;
+
+  const getRequestUser = (req) => {
+    const user = database.getSession(sessionToken(req));
+    const expectedAccount = req.headers['x-shadow-account'];
+    if (expectedAccount !== undefined) {
+      if (typeof expectedAccount !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(expectedAccount)) throw httpError(400, '계정 확인 헤더가 올바르지 않습니다.');
+      if (user && user.id !== expectedAccount) throw httpError(409, '계정이 변경되었습니다. 다시 로그인 상태를 확인해 주세요.');
+    }
+    return user;
+  };
+  const requireCurrentSession = (req, user) => {
+    // A session can expire or be revoked while an incomplete request body waits.
+    const current = getRequestUser(req);
+    if (!current || current.id !== user.id || current.sessionId !== user.sessionId) throw httpError(401, '로그인 세션이 만료되거나 종료되었습니다. 다시 로그인해 주세요.');
+  };
 
   const rateLimit = (req) => {
     const key = clientIp(req);
@@ -126,13 +145,39 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
     res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_SECONDS}${secure ? '; Secure' : ''}`);
   };
   const clearSession = (res) => res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? '; Secure' : ''}`);
+  const scheduleMail = () => {
+    if (mailStopping || mailPumpScheduled || activeMail >= 4 || !mailQueue.length) return;
+    mailPumpScheduled = true;
+    // Finish accepting the HTTP request before inspecting an email or sending it.
+    setImmediate(() => {
+      mailPumpScheduled = false;
+      if (mailStopping) return;
+      while (activeMail < 4 && mailQueue.length) {
+        const job = mailQueue.shift();
+        activeMail++;
+        void Promise.resolve().then(() => { if (!mailStopping) return job.operation(); }).catch(() => undefined).finally(() => {
+          activeMail--;
+          job.finish();
+          scheduleMail();
+        });
+      }
+    });
+  };
   const enqueueMail = (operation) => {
-    if (!mailer.available || pendingMail.size >= 100) return false;
-    // Resolve the HTTP request before looking up the address or contacting SMTP.
-    const job = new Promise((resolveJob) => setImmediate(resolveJob)).then(operation).catch(() => undefined);
-    pendingMail.add(job);
-    void job.finally(() => pendingMail.delete(job));
+    if (!mailer.available || mailStopping || pendingMail.size >= 100) return false;
+    let complete;
+    const completion = new Promise((resolveJob) => { complete = resolveJob; });
+    pendingMail.add(completion);
+    mailQueue.push({ operation, finish: () => { pendingMail.delete(completion); complete(); } });
+    scheduleMail();
     return true;
+  };
+  const stopMail = () => {
+    mailStopping = true;
+    // Waiting jobs have not created tokens or contacted SMTP. Do not start them
+    // during shutdown; only the at-most-four bounded transport calls may finish.
+    for (const job of mailQueue.splice(0)) job.finish();
+    return Promise.allSettled([...pendingMail]);
   };
   const reserveMailRequest = (email, purpose) => {
     const now = Date.now();
@@ -146,6 +191,7 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
   };
   const requestAccountMail = (email, purpose) => {
     if (!mailer.available) throw httpError(503, '서버에 메일 발송이 설정되지 않아 이메일 확인과 비밀번호 복구를 사용할 수 없습니다.');
+    if (mailStopping) throw httpError(503, '서버를 종료하고 있어 메일 요청을 받지 않습니다. 잠시 후 다시 시도해 주세요.');
     if (pendingMail.size >= 100) throw httpError(429, '메일 요청을 처리 중입니다. 잠시 후 다시 시도해 주세요.');
     if (!reserveMailRequest(email, purpose)) return;
     enqueueMail(async () => {
@@ -190,12 +236,16 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
     }
   }
 
+  const activeRequests = new Set();
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, maxHeaderSize: 16_384 }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    let finishRequest;
+    const pendingRequest = new Promise((done) => { finishRequest = done; });
+    activeRequests.add(pendingRequest);
     try {
       const url = new URL(req.url ?? '/', origin);
       const path = url.pathname;
@@ -257,12 +307,7 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
           activePasswordChecks--;
         }
       }
-      const user = database.getSession(sessionToken(req));
-      const expectedAccount = req.headers['x-shadow-account'];
-      if (expectedAccount !== undefined) {
-        if (typeof expectedAccount !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(expectedAccount)) throw httpError(400, '계정 확인 헤더가 올바르지 않습니다.');
-        if (user && user.id !== expectedAccount) throw httpError(409, '계정이 변경되었습니다. 다시 로그인 상태를 확인해 주세요.');
-      }
+      const user = getRequestUser(req);
       if (path === '/api/auth/me' && req.method === 'GET') return json(res, 200, { user: userView(user) });
       if (!user) throw httpError(401, '로그인이 필요합니다.');
       if (path === '/api/auth/logout' && req.method === 'POST') {
@@ -273,12 +318,14 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
       if (path === '/api/auth/email-verification/request' && req.method === 'POST') {
         rateLimit(req);
         await readJson(req);
+        requireCurrentSession(req, user);
         requestAccountMail(user.email, 'email-verification');
         return json(res, 202, { ok: true, message: '아직 확인하지 않은 이메일 주소로 확인 링크를 보냅니다.' });
       }
       if (path === '/api/auth/password/change' && req.method === 'POST') {
         rateLimit(req);
         const body = await readJson(req);
+        requireCurrentSession(req, user);
         const password = validatePassword(body.password);
         const currentPassword = validatePassword(body.currentPassword);
         if (activePasswordChecks >= 4) throw httpError(429, '인증 요청을 처리 중입니다. 잠시 후 다시 시도해 주세요.');
@@ -296,11 +343,13 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
       if (path === '/api/auth/sessions/revoke-others' && req.method === 'POST') {
         rateLimit(req);
         await readJson(req);
+        requireCurrentSession(req, user);
         return json(res, 200, { ok: true, revokedSessions: database.revokeOtherSessions(user.id, user.sessionId) });
       }
       if (path === '/api/state' && req.method === 'GET') return json(res, 200, database.getState(user.id));
       if (path === '/api/state' && req.method === 'PUT') {
         const { state, revision } = await readJson(req);
+        requireCurrentSession(req, user);
         if (!isAppState(state) || !Number.isSafeInteger(revision) || revision < 0) throw httpError(400, '일정 데이터 또는 버전이 올바르지 않습니다.');
         const result = database.saveState(user.id, state, revision);
         if (!result.ok) return json(res, 409, { error: '다른 기기에서 일정이 변경되었습니다. 서버 일정을 다시 확인해 주세요.', revision: result.revision });
@@ -309,6 +358,7 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
       if (path === '/api/shares' && req.method === 'GET') return json(res, 200, { shares: database.listShares(user.id) });
       if (path === '/api/shares' && req.method === 'POST') {
         const { title, state } = await readJson(req);
+        requireCurrentSession(req, user);
         if (typeof title !== 'string' || !title.trim() || title.trim().length > 100 || !isAppState(state)) throw httpError(400, '공유 제목(1~100자)과 올바른 일정 데이터가 필요합니다.');
         const share = database.createShare(user.id, title.trim(), state);
         if (!share) throw httpError(409, '공유 링크는 계정당 100개까지 만들 수 있습니다. 사용하지 않는 링크를 해제해 주세요.');
@@ -322,6 +372,7 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
       if (path === '/api/integrations' || path.startsWith('/api/integrations/')) {
         if (integrations) {
           const body = ['GET', 'HEAD'].includes(req.method) ? undefined : await readJson(req);
+          requireCurrentSession(req, user);
           const result = await integrations.route({ method: req.method, path, url, body, userId: user.id, sessionId: user.sessionId });
           if (result?.redirect) {
             res.writeHead(result.status ?? 302, { Location: result.redirect });
@@ -339,23 +390,39 @@ export function createApp({ dbPath, origin = process.env.SHADOW_ORIGIN || proces
       if (res.headersSent) return res.end();
       if (error.status === 429) res.setHeader('Retry-After', '900');
       json(res, error.status ?? 500, { error: error.status ? error.message : '서버가 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.' });
+    } finally {
+      activeRequests.delete(pendingRequest);
+      finishRequest();
     }
   });
+  let closing = null;
   server.on('listening', () => {
+    if (closing) return;
     try { integrations?.start?.(); }
     catch { console.error('Background calendar synchronization could not start. Check server configuration and restart.'); }
   });
-  let closed = false;
   return {
     server,
     database,
-    async close() {
-      if (closed) return;
-      closed = true;
-      if (server.listening) await new Promise((resolveClose) => server.close(resolveClose));
-      await integrations?.stop?.();
-      await Promise.all(pendingMail);
-      database.close();
+    close() {
+      if (closing) return closing;
+      // Stop scheduling immediately, not after an active HTTP request has drained.
+      // Every caller receives the same promise and keeps the database alive until
+      // both request handlers and background jobs have finished using it.
+      closing = (async () => {
+        const mailStopped = stopMail();
+        const stopped = Promise.resolve().then(() => integrations?.stop?.());
+        const drained = server.listening ? new Promise((resolveClose, rejectClose) => {
+          server.close((error) => error ? rejectClose(error) : resolveClose());
+        }) : Promise.resolve();
+        const outcomes = await Promise.allSettled([stopped, drained, mailStopped]);
+        await Promise.allSettled([...activeRequests]);
+        // A failed stop must not close a database that a background job may use.
+        const failure = outcomes.find((outcome) => outcome.status === 'rejected');
+        if (failure) throw failure.reason;
+        database.close();
+      })();
+      return closing;
     },
   };
 }

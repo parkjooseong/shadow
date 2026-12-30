@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Icon } from '../../app/Icon';
 import { addDays, getFootprint } from '../../domain/calendar';
 import { expandEvents } from '../../domain/recurrence';
 import type { CalendarEvent } from '../../domain/types';
@@ -41,7 +42,11 @@ export function NotificationSettings({ events }: { events: CalendarEvent[] }) {
     return () => window.clearInterval(timer);
   }, [enabled, events]);
   return <div className="notification-settings">
-    <button className="button ghost" onClick={() => enabled ? (setEnabled(false), setMessage('알림을 껐습니다.')) : void enable()}>{enabled ? '알림 끄기' : '브라우저 알림 켜기'}</button>
-    <span role={message ? 'status' : undefined}>{message || '이 탭이 열린 동안만 알림을 제공합니다.'}</span>
+    <button className="icon-button" aria-label={enabled ? '알림 끄기' : '브라우저 알림 켜기'}
+      aria-pressed={enabled} aria-describedby="notification-info"
+      onClick={() => enabled ? (setEnabled(false), setMessage('알림을 껐습니다.')) : void enable()}>
+      <Icon name="bell" size={18} />
+    </button>
+    <span id="notification-info" role={message ? 'status' : undefined}>{message || '이 탭이 열린 동안만 알림을 제공합니다.'}</span>
   </div>;
 }

@@ -28,9 +28,13 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci
+      - name: Check dependency advisories
+        run: npm audit --audit-level=moderate
       - run: npm run verify
       - run: npm run smoke
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e -- --project=chromium
       - name: Build the container without publishing
         run: docker build --tag shadow-calendar:ci .
+      - name: Verify production container and persistent restart
+        run: npm run smoke:container -- --image shadow-calendar:ci

@@ -2,7 +2,6 @@ import { getFootprint, toAbsoluteMinute } from '../../domain/calendar';
 import type { CalendarEvent, FootprintSegment } from '../../domain/types';
 
 export const HOUR_HEIGHT = 68;
-export const MINUTE_HEIGHT = HOUR_HEIGHT / 60;
 export const DAY_MINUTES = 1440;
 export const MIN_EVENT_HEIGHT = 24;
 
@@ -14,7 +13,7 @@ export interface DayPlacement {
 }
 
 /** All segments of an event share a lane, including shadows continued from another day. */
-export function layoutDay(events: CalendarEvent[], date: string): DayPlacement[] {
+export function layoutDay(events: CalendarEvent[], date: string, hourHeight = HOUR_HEIGHT): DayPlacement[] {
   const dayStart = toAbsoluteMinute(date, 0);
   const intervals = events.map((event) => {
     const segments = getFootprint(event).filter((segment) => segment.end > dayStart && segment.start < dayStart + DAY_MINUTES);
@@ -23,7 +22,7 @@ export function layoutDay(events: CalendarEvent[], date: string): DayPlacement[]
       event,
       segments,
       start: Math.max(dayStart, segments[0]?.start ?? Infinity),
-      end: Math.min(dayStart + DAY_MINUTES, Math.max(segments.at(-1)?.end ?? -Infinity, core ? core.start + MIN_EVENT_HEIGHT / MINUTE_HEIGHT : -Infinity)),
+      end: Math.min(dayStart + DAY_MINUTES, Math.max(segments.at(-1)?.end ?? -Infinity, core ? core.start + MIN_EVENT_HEIGHT * 60 / hourHeight : -Infinity)),
       lane: 0,
       laneCount: 1,
     };
@@ -105,4 +104,13 @@ export function eventForeground(color: string): '#000000' | '#ffffff' {
     .map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
   const luminance = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
   return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? '#000000' : '#ffffff';
+}
+
+export function eventColors(color: string) {
+  const foreground = eventForeground(color);
+  return {
+    '--event-color': color,
+    '--event-foreground': foreground,
+    '--event-surface': foreground === '#000000' ? 'color-mix(in srgb, var(--event-color) 28%, white)' : color,
+  };
 }

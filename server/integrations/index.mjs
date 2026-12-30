@@ -11,6 +11,16 @@ const RECOVERY_MESSAGE = '저장된 연결 정보를 읽을 수 없습니다. �
 
 export function createIntegrationService({ store, env = process.env, fetchImpl = fetch, now = Date.now, adapterFactory } = {}) {
   const busyUsers = new Set();
+  const activeRoutes = new Set();
+  let stopping = false;
+  let stopped = null;
+  const checkRunning = () => {
+    if (stopping) fail('server_stopping', '서버가 종료 중입니다. 다시 시작한 뒤 동기화를 재시도해 주세요.', 503);
+  };
+  // Let an accepted request finish, but never start another provider request
+  // (including pagination) after shutdown. Existing idempotent IDs/caches keep
+  // interrupted responses recoverable on the next explicitly authorized run.
+  const providerFetch = (...args) => { checkRunning(); return fetchImpl(...args); };
   const publicOrigin = () => {
     let url;
     try { url = new URL(env.SHADOW_PUBLIC_URL || env.SHADOW_ORIGIN || 'http://localhost:5173'); } catch { fail('invalid_configuration', 'SHADOW_PUBLIC_URL 설정을 확인해 주세요.', 503); }
@@ -41,29 +51,34 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
     if (adapterFactory) return adapterFactory({ provider, connection, state });
     if (provider === 'apple') {
       const { importIcs, exportIcs } = await import('../../src/services/interchange.ts');
-      return createCalDavAdapter({ connection, fetchImpl, eventTypes: state?.eventTypes || [], importIcs, exportIcs });
+      return createCalDavAdapter({ connection, fetchImpl: providerFetch, eventTypes: state?.eventTypes || [], importIcs, exportIcs });
     }
     let credentials = connection.credentials;
     if (credentials.expiresAt < now() + 60000) {
       if (!credentials.refreshToken) fail('provider_auth', '인증이 만료되었습니다. 캘린더를 다시 연결해 주세요.', 401);
-      const token = await exchangeToken(fetchImpl, oauthConfig(provider, env), { grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
+      const token = await exchangeToken(providerFetch, oauthConfig(provider, env), { grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
       credentials = { accessToken: token.access_token, refreshToken: token.refresh_token || credentials.refreshToken, expiresAt: now() + Number(token.expires_in) * 1000 };
       connection.credentials = credentials;
       save(userId, provider, connection);
     }
-    return createOAuthAdapter({ provider, connection, fetchImpl, accessToken: credentials.accessToken });
+    return createOAuthAdapter({ provider, connection, fetchImpl: providerFetch, accessToken: credentials.accessToken });
   };
 
   async function sync(userId, provider, resolution) {
+    checkRunning();
     const connection = connectionFor(userId, provider);
     const initial = store.getState(userId);
     if (!initial.state) fail('missing_calendar', '먼저 내 계정에 캘린더를 저장해 주세요.', 409);
     const api = await adapter(userId, provider, connection, initial.state);
     const result = { imported: 0, exported: 0, deleted: 0, conflicts: [], warnings: [] };
+    let previousConflicts;
     try {
+      checkRunning();
       await api.ensureCalendar();
       save(userId, provider, connection);
+      checkRunning();
       const remote = await api.list();
+      checkRunning();
       const nextCache = remote.full ? {} : { ...connection.remoteCache };
       for (const item of remote.items) {
         if (typeof item.id !== 'string' || !item.id || (!item.deleted && !item.unsupported && !item.etag)) fail('invalid_provider_response', '외부 일정 식별자 또는 버전이 없습니다.', 502);
@@ -78,7 +93,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
       connection.remoteCache = nextCache;
       // Cache remote snapshots before consuming cursors so unresolved conflicts survive incremental sync.
       connection.cursor = remote.cursor;
-      const previousConflicts = connection.conflicts;
+      previousConflicts = connection.conflicts;
       connection.conflicts = [];
       save(userId, provider, connection);
 
@@ -135,6 +150,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
       };
 
       for (const [remoteId, mapping] of Object.entries(connection.mappings)) {
+        checkRunning();
         const item = nextCache[remoteId];
         if (!item) continue;
         const local = store.getState(userId).state?.events.find((event) => event.id === mapping.localId);
@@ -178,6 +194,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
       }
 
       for (const item of Object.values(nextCache)) {
+        checkRunning();
         if (item.deleted || connection.mappings[item.id]) continue;
         if (item.unsupported) { result.warnings.push(item.warning || '지원되지 않는 외부 일정을 보존했습니다.'); continue; }
         const latest = store.getState(userId);
@@ -195,6 +212,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
       }
 
       for (const local of store.getState(userId).state.events) {
+        checkRunning();
         if (Object.values(connection.mappings).some((mapping) => mapping.localId === local.id && !mapping.deleted)) continue;
         // A unresolved remote deletion must not cause an automatic re-export.
         if (connection.conflicts.some((item) => item.eventId === local.id)) continue;
@@ -216,6 +234,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
           else throw error;
         }
       }
+      checkRunning();
       connection.lastSyncedAt = new Date(now()).toISOString();
       connection.lastError = null;
       save(userId, provider, connection);
@@ -223,10 +242,17 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
       result.warnings = [...new Set(result.warnings)];
       return result;
     } catch (error) {
-      connection.lastError = error instanceof IntegrationError ? error.message : '동기화를 완료하지 못했습니다. 다시 시도해 주세요.';
-      if (error.code === 'provider_auth' && connection.credentials.refreshToken) connection.credentials.expiresAt = 0;
+      let failure = error;
+      if (stopping) {
+        // Conflicts not yet revisited must not disappear when a batch is paused.
+        const known = new Set(connection.conflicts.map((item) => item.id));
+        for (const conflict of previousConflicts ?? []) if (!known.has(conflict.id)) connection.conflicts.push(conflict);
+        failure = new IntegrationError('server_stopping', '서버 종료로 동기화를 멈췄습니다. 다시 시작한 뒤 재시도해 주세요.', 503);
+      }
+      connection.lastError = failure instanceof IntegrationError ? failure.message : '동기화를 완료하지 못했습니다. 다시 시도해 주세요.';
+      if (failure.code === 'provider_auth' && connection.credentials.refreshToken) connection.credentials.expiresAt = 0;
       save(userId, provider, connection);
-      throw error;
+      throw failure;
     }
   }
 
@@ -241,6 +267,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
   } });
 
   async function perform({ method, path, url, body = {}, userId, sessionId }) {
+    checkRunning();
     if (!userId || !sessionId) fail('unauthorized', '로그인이 필요합니다.', 401);
     const parsedUrl = url instanceof URL ? url : new URL(url || path, 'http://localhost');
     const pathname = path || parsedUrl.pathname;
@@ -318,7 +345,7 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
         if (parsedUrl.searchParams.has('error')) return { status: 303, redirect: `/?integration=cancelled&provider=${provider}` };
         const code = parsedUrl.searchParams.get('code');
         if (!code || code.length > 8192) fail('invalid_oauth_code', '인증 코드가 올바르지 않습니다.');
-        const token = await exchangeToken(fetchImpl, oauthConfig(provider, env), { grant_type: 'authorization_code', code, code_verifier: pending.verifier, redirect_uri: pending.redirectUri });
+        const token = await exchangeToken(providerFetch, oauthConfig(provider, env), { grant_type: 'authorization_code', code, code_verifier: pending.verifier, redirect_uri: pending.redirectUri });
         save(userId, provider, newConnection({ accessToken: token.access_token, refreshToken: token.refresh_token, expiresAt: now() + Number(token.expires_in) * 1000 }));
         return { status: 303, redirect: `/?integration=connected&provider=${provider}` };
       }
@@ -338,13 +365,23 @@ export function createIntegrationService({ store, env = process.env, fetchImpl =
   }
 
   return {
-    start: automation.start,
-    stop: automation.stop,
+    start() { if (!stopping) automation.start(); },
+    stop() {
+      if (stopped) return stopped;
+      stopping = true;
+      stopped = Promise.all([automation.stop(), ...activeRoutes]).then(() => undefined);
+      return stopped;
+    },
     tick: automation.tick,
-    async route(input) {
-      try { return await perform(input); } catch (error) {
-        return { status: error instanceof IntegrationError ? error.status : 502, body: { error: error instanceof IntegrationError ? error.message : '캘린더 연결 작업을 완료하지 못했습니다.', code: error instanceof IntegrationError ? error.code : 'integration_failed' } };
-      }
+    route(input) {
+      const operation = (async () => {
+        try { return await perform(input); } catch (error) {
+          return { status: error instanceof IntegrationError ? error.status : 502, body: { error: error instanceof IntegrationError ? error.message : '캘린더 연결 작업을 완료하지 못했습니다.', code: error instanceof IntegrationError ? error.code : 'integration_failed' } };
+        }
+      })();
+      activeRoutes.add(operation);
+      void operation.finally(() => activeRoutes.delete(operation));
+      return operation;
     },
   };
 }

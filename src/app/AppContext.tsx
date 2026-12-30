@@ -184,12 +184,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const dispatch = useCallback<AppContextValue['dispatch']>((action) => {
     if (blocked.current) return false;
-    const error = getActionError(state, action);
+    const current = currentState.current;
+    const error = action.type === 'state/replace' && action.expectedState && current !== action.expectedState
+      ? '처리하는 동안 캘린더가 변경되어 가져오기를 중단했습니다. 현재 일정을 확인하고 다시 시도해 주세요.'
+      : getActionError(current, action);
     setActionError(error);
     if (error) return false;
+    // Reject a second stale replacement even before React flushes this batch.
+    currentState.current = reducer(current, action);
     rawDispatch(action);
     return true;
-  }, [state]);
+  }, []);
 
   const value = useMemo<AppContextValue>(() => ({
     state,

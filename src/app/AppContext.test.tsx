@@ -42,6 +42,40 @@ async function settled() {
 }
 
 describe('provider storage recovery', () => {
+  it('returns false for a stale replacement queued in the same batch as a local edit', async () => {
+    let context!: ReturnType<typeof useApp>;
+    function Capture() { context = useApp(); return <Probe />; }
+    render(<AppProvider><Capture /></AppProvider>);
+    await settled();
+    const expectedState = context.state;
+    let accepted: boolean | undefined;
+    act(() => {
+      context.dispatch({ type: 'event/save', event });
+      accepted = context.dispatch({ type: 'state/replace', state: createInitialState(), expectedState });
+    });
+    expect(accepted).toBe(false);
+    await settled();
+    expect(screen.getByRole('alert')).toHaveTextContent('캘린더가 변경되어 가져오기를 중단');
+    expect(loadStored().events).toEqual([event]);
+  });
+
+  it('returns false from a retained dispatch callback when an asynchronous replacement is stale', async () => {
+    let context!: ReturnType<typeof useApp>;
+    function Capture() { context = useApp(); return <Probe />; }
+    render(<AppProvider><Capture /></AppProvider>);
+    await settled();
+    const expectedState = context.state;
+    const earlierDispatch = context.dispatch;
+    fireEvent.click(screen.getByText('Save event'));
+    await settled();
+    let accepted: boolean | undefined;
+    act(() => { accepted = earlierDispatch({ type: 'state/replace', state: createInitialState(), expectedState }); });
+    expect(accepted).toBe(false);
+    expect(screen.getByRole('alert')).toHaveTextContent('캘린더가 변경되어 가져오기를 중단');
+    expect(screen.getByLabelText('titles')).toHaveTextContent('병원');
+    expect(loadStored().events).toEqual([event]);
+  });
+
   it('cancels a waiting save and clears pending when reloading corrupt external data', async () => {
     render(<AppProvider><Probe /></AppProvider>);
     await settled();

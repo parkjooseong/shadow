@@ -12,7 +12,7 @@ function appointment(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
 }
 
 function draw(events: CalendarEvent[], conflictEvents: CalendarEvent[]) {
-  return render(<Calendar days={['2026-09-07']} events={events} conflictEvents={conflictEvents} eventTypes={createInitialState().eventTypes} onSelect={vi.fn()} onCreate={vi.fn()} />);
+  return render(<Calendar days={['2026-09-07']} events={events} conflictEvents={conflictEvents} eventTypes={createInitialState().eventTypes} onSelect={vi.fn()} onCreate={vi.fn()} onDay={vi.fn()} />);
 }
 
 function pointer(target: Element | Window, type: string, y: number) {

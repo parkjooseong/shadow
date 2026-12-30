@@ -20,6 +20,7 @@ export function createAutoSyncScheduler({ store, run, now = Date.now, pollMs = 3
   let timer = null;
   let inFlight = null;
   let stopped = false;
+  let stopping = null;
   let schedulerError = null;
   const pendingRecords = new Map();
   const available = () => ['getAutomation', 'saveAutomation', 'listDueAutomations', 'listEnabledAutomations'].every((method) => typeof store[method] === 'function');
@@ -108,7 +109,7 @@ export function createAutoSyncScheduler({ store, run, now = Date.now, pollMs = 3
   }
 
   function start() {
-    if (timer) return;
+    if (timer || stopping) return;
     stopped = false;
     if (available()) {
       try {
@@ -123,11 +124,13 @@ export function createAutoSyncScheduler({ store, run, now = Date.now, pollMs = 3
     void tick();
   }
 
-  async function stop() {
+  function stop() {
+    if (stopping) return stopping;
     stopped = true;
     if (timer) clearIntervalImpl(timer);
     timer = null;
-    await inFlight;
+    stopping = Promise.resolve(inFlight).then(() => undefined);
+    return stopping;
   }
 
   return { get, configure, record, tick, start, stop, status: () => ({ running: timer !== null && !stopped, error: schedulerError }) };

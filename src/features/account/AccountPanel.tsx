@@ -34,6 +34,10 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
   const inFlight = useRef(false);
+  const mounted = useRef(false);
+  const operation = useRef(0);
+  const currentState = useRef(state);
+  currentState.current = state;
   const [remote, setRemote] = useState<CloudState>();
   const [shares, setShares] = useState<Share[]>([]);
   const [providers, setProviders] = useState<Connection[]>([]);
@@ -41,12 +45,15 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
   const [shareTitle, setShareTitle] = useState('SHADOW 일정 공유');
   const conflicts = providers.flatMap((provider) => (provider.conflicts ?? []).map((conflict) => ({ ...conflict, provider: provider.id })));
 
-  const run = async (work: () => Promise<void>) => {
+  const close = () => { operation.current++; onClose(); };
+  const run = async (work: (isActive: () => boolean) => Promise<void>) => {
     if (inFlight.current || checkingSession) return;
+    const version = ++operation.current;
+    const isActive = () => mounted.current && operation.current === version;
     inFlight.current = true;
     setBusy(true); setError(''); setMessage('');
-    try { await work(); } catch (cause) { setError(errorMessage(cause)); }
-    finally { inFlight.current = false; setBusy(false); }
+    try { await work(isActive); } catch (cause) { if (isActive()) setError(errorMessage(cause)); }
+    finally { if (isActive()) { inFlight.current = false; setBusy(false); } }
   };
   const refresh = useCallback(async (isActive: () => boolean = () => true) => {
     const results = await Promise.allSettled([
@@ -67,6 +74,8 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
   }, [accountApi]);
   useEffect(() => {
     let active = true;
+    const pendingOperation = operation;
+    mounted.current = true;
     void api<{ user: User | null }>('/api/auth/me').then(async (result) => {
       if (!active) return;
       accountId.current = result.user?.id;
@@ -74,7 +83,7 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
       if (result.user) await refresh(() => active);
     }).catch((cause: unknown) => { if (active) setError(errorMessage(cause)); })
       .finally(() => { if (active) setCheckingSession(false); });
-    return () => { active = false; };
+    return () => { active = false; mounted.current = false; pendingOperation.current++; };
   }, [refresh]);
   const authenticate = (form: HTMLFormElement) => {
     const data = new FormData(form);
@@ -105,12 +114,18 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
     setRemote({ state, revision: result.revision });
     setMessage('서버에 저장했습니다. 다른 기기에서 서버 데이터 가져오기를 누르면 반영됩니다.');
   });
-  const pull = () => void run(async () => {
+  const pull = () => void run(async (isActive) => {
+    const expectedState = state;
+    const requestedAccount = accountId.current;
     const latest = validateCloudState(await accountApi<CloudState>('/api/state'));
+    if (!isActive()) return;
+    if (accountId.current !== requestedAccount) throw new Error('계정이 변경되어 가져오기를 중단했습니다. 다시 로그인한 뒤 서버 상태를 확인해 주세요.');
+    if (currentState.current !== expectedState) throw new Error('서버 응답을 기다리는 동안 캘린더가 변경되어 가져오기를 중단했습니다. 현재 일정을 확인하고 다시 시도해 주세요.');
     setRemote(latest);
     if (!latest.state) throw new Error('서버에 저장된 일정이 없습니다.');
     if (window.confirm('서버 캘린더로 이 브라우저의 일정을 교체할까요? 실행 취소할 수 있습니다.')) {
-      if (!dispatch({ type: 'state/replace', state: latest.state })) throw new Error('브라우저에 일정을 적용하지 못했습니다. 로컬 저장 상태를 확인해 주세요.');
+      if (!isActive()) return;
+      if (!dispatch({ type: 'state/replace', state: latest.state, expectedState })) throw new Error('브라우저에 일정을 적용하지 못했습니다. 현재 일정과 로컬 저장 상태를 확인해 주세요.');
       setMessage('서버 캘린더를 가져왔습니다.');
     }
   });
@@ -121,8 +136,8 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
     setMessage(`가져오기 ${result.imported} · 내보내기 ${result.exported} · 삭제 ${result.deleted}. ${(result.warnings ?? []).join(' ')} 서버 데이터 가져오기로 이 브라우저에도 반영하세요.`);
   });
 
-  return <SidePanel titleId="account-title" className="type-panel" onClose={onClose}>
-    <div className="panel-header"><h2 id="account-title">계정과 동기화</h2><button className="icon-button" aria-label="계정 패널 닫기" onClick={onClose}>×</button></div>
+  return <SidePanel titleId="account-title" className="type-panel" onClose={close}>
+    <div className="panel-header"><h2 id="account-title">계정과 동기화</h2><button className="icon-button" aria-label="계정 패널 닫기" onClick={close}>×</button></div>
     {!user ? <>
       <p className="panel-description">계정을 사용하면 캘린더를 서버에 보관하고 다른 기기와 공유할 수 있습니다. 로컬 데이터는 로그인만으로 업로드되지 않습니다.</p>
       <form className="stack" onSubmit={(event) => { event.preventDefault(); authenticate(event.currentTarget); }}>
@@ -138,11 +153,12 @@ export function AccountPanel({ onClose }: { onClose: () => void }) {
       <p>{user.name} · {user.email}</p>
       <button className="button ghost" disabled={busy || checkingSession} onClick={() => void run(async () => {
         try { await accountApi('/api/auth/logout', 'POST', {}); } catch (cause) { if (!(cause instanceof ApiError) || cause.status !== 401) throw cause; }
+        accountId.current = undefined;
         setUser(null); setMode('login'); setRemote(undefined); setProviders([]); setShares([]); setShareTitle('SHADOW 일정 공유');
         sessionChanged();
         setMessage('로그아웃했습니다. 이 브라우저의 데이터는 남아 있습니다. 공유 기기에서는 백업 후 전체 초기화를 이용하세요.');
       })}>로그아웃</button>
-      <AccountSecurity user={user} onSignedOut={() => { setUser(null); setMode('login'); setRemote(undefined); setProviders([]); setShares([]); setMessage('비밀번호를 변경하고 모든 기기에서 로그아웃했습니다. 새 비밀번호로 로그인해 주세요.'); }} />
+      <AccountSecurity user={user} onSignedOut={() => { accountId.current = undefined; setUser(null); setMode('login'); setRemote(undefined); setProviders([]); setShares([]); setMessage('비밀번호를 변경하고 모든 기기에서 로그아웃했습니다. 새 비밀번호로 로그인해 주세요.'); }} />
       <CloudSyncSettings userId={user.id} disabled={busy || checkingSession || storageBlocked} />
       <section className="account-section"><h3>서버 캘린더</h3>
         <p className="panel-description">브라우저 {state.events.length}개 · 서버 {remote ? `${remote.state?.events.length ?? 0}개` : '확인 필요'} · 버전 {remote?.revision ?? '—'}. 내용이 다른 경우 자동으로 덮어쓰지 않습니다.</p>

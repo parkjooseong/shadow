@@ -1,8 +1,8 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppProvider } from '../../app/AppContext';
+import { AppProvider, useApp } from '../../app/AppContext';
 import { api, ApiError } from '../../services/api';
 import { createInitialState, STORAGE_KEY } from '../../services/storage';
 import { AccountPanel } from './AccountPanel';
@@ -52,6 +52,54 @@ afterEach(() => {
 });
 
 describe('account workflows', () => {
+  it.each(['close', 'change'] as const)('does not apply a delayed server pull after %s during the request', async (action) => {
+    function Harness() {
+      const { state, dispatch, storagePending } = useApp();
+      const [open, setOpen] = useState(true);
+      return <>
+        <output aria-label="titles">{state.events.map((event) => event.title).join(',')}</output>
+        <output aria-label="pending">{String(storagePending)}</output>
+        <button onClick={() => dispatch({ type: 'event/save', event: { ...state.events[0], title: 'Recent local edit' } })}>Local edit</button>
+        {open && <AccountPanel onClose={() => setOpen(false)} />}
+      </>;
+    }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(initial()));
+    render(<AppProvider><Harness /></AppProvider>);
+    const pull = await screen.findByRole('button', { name: '서버 데이터 가져오기' });
+    await waitFor(() => expect(pull).toBeEnabled());
+    let resolve!: (value: unknown) => void;
+    respond(async (path, method, body) => path === '/api/state' && (method ?? 'GET') === 'GET'
+      ? await new Promise((done) => { resolve = done; }) : fallback(path, method, body));
+    fireEvent.click(pull);
+    expect(pull).toBeDisabled();
+    if (action === 'close') fireEvent.click(screen.getByRole('button', { name: '계정 패널 닫기' }));
+    fireEvent.click(screen.getByText('Local edit'));
+    await act(async () => resolve(remote));
+    await waitFor(() => expect(screen.getByLabelText('pending')).toHaveTextContent('false'));
+    expect(window.confirm).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('titles')).toHaveTextContent('Recent local edit');
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).events[0].title).toBe('Recent local edit');
+    expect(screen.queryByText('서버 캘린더를 가져왔습니다.')).not.toBeInTheDocument();
+    if (action === 'change') {
+      expect(screen.getByRole('alert')).toHaveTextContent('캘린더가 변경되어 가져오기를 중단');
+      expect(pull).toBeEnabled();
+    }
+  });
+
+  it('applies an unchanged server pull only after confirmation', async () => {
+    remote = { state: { ...initial(), events: [{ ...initial().events[0], title: 'Server appointment' }] }, revision: 4 };
+    mount();
+    const pull = await screen.findByRole('button', { name: '서버 데이터 가져오기' });
+    await waitFor(() => expect(pull).toBeEnabled());
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    fireEvent.click(pull);
+    await waitFor(() => expect(pull).toBeEnabled());
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).events[0].title).toBe('Private appointment');
+    fireEvent.click(pull);
+    await screen.findByText('서버 캘린더를 가져왔습니다.');
+    await waitFor(() => expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).events[0].title).toBe('Server appointment'));
+  });
+
   it('waits for session lookup and matches backend registration limits without uploading data', async () => {
     let resolveSession!: (value: unknown) => void;
     respond(async (path, method, body) => {

@@ -6,7 +6,7 @@ These files prepare a deployment; they do not create hosting, publish an image, 
 
 The Dockerfile uses a [multi-stage build](https://docs.docker.com/build/building/multi-stage/): `npm ci` and the Vite build run in the build stage; the runtime contains built assets, the server, required shared TypeScript domain/ICS files, and the backup script. It does not need runtime npm packages. The process runs as the image's non-root `node` user. `.dockerignore` excludes local environments, databases, development mail, VCS state, tests, and logs from the build context.
 
-The [Compose service](https://docs.docker.com/reference/compose-file/services/) uses a persistent `shadow-data` volume mounted at `/app/data`, a read-only root filesystem, a small temporary filesystem, dropped capabilities, and no-new-privileges. Only host loopback `127.0.0.1:8787` is published. A health check verifies `/api/health`; it does not prove mail delivery or external provider authorization. Graceful shutdown closes the SQLite connection before process exit.
+The [Compose service](https://docs.docker.com/reference/compose-file/services/) uses a persistent `shadow-data` volume mounted at `/app/data`, a read-only root filesystem, a small temporary filesystem, dropped capabilities, and no-new-privileges. Only host loopback `127.0.0.1:8787` is published. A health check verifies `/api/health`; it does not prove mail delivery, external provider authorization, or the outcome of every future database write.
 
 Before an authorized deployment:
 
@@ -15,6 +15,8 @@ Before an authorized deployment:
 3. Configure only known proxy peer IPs in `SHADOW_TRUSTED_PROXIES`, following [server.md](./server.md). A Docker bridge peer may differ from host loopback. Do not guess trust entries or disable TLS/Origin checks.
 4. Provision a persistent 32-byte base64 `SHADOW_ENCRYPTION_KEY` and retain it securely outside database backups. Configure SMTP/provider credentials only when those optional features are wanted; production rejects the development outbox. See [mail.md](./mail.md) and [integrations.md](./integrations.md).
 5. Review the configuration with `docker compose config --quiet`. Do not print the expanded Compose configuration in shared logs because environment values may contain secrets.
+
+Run `npm run build` and `npm run preflight` before a host deployment. Preflight forces production validation, loads a private `.env` if present, and performs read-only path/asset checks; it does not create or open the SQLite database, send mail, or contact external providers. An explicit HTTPS `SHADOW_ORIGIN`, matching `SHADOW_PUBLIC_URL` (or omission to inherit the origin), complete optional OAuth credentials, valid proxy/mail settings, a persistent database path outside the public build, and readable built SPA assets are required. Optional disabled mail/provider features produce warnings. Production server startup performs these checks again before opening SQLite or listening. Development still permits the local Vite origin and an absent production build. A preflight pass does not establish DNS/TLS correctness or real-account connectivity.
 
 When the operator chooses to start the service:
 
@@ -25,6 +27,12 @@ docker compose ps
 ```
 
 The first named volume inherits `/app/data` ownership for the non-root user. Existing volumes or bind mounts need compatible private ownership/ACLs; this repository does not change host permissions automatically. Do not use `docker compose down --volumes` for routine upgrades: it removes persistent data. Rebuild and replace the service only after a verified backup, leaving the volume intact.
+
+## Shutdown and restart
+
+SIGTERM and SIGINT share one shutdown operation, including repeated or mixed signals. The server immediately stops accepting new connections, scheduling new external work, and starting queued emails. Active HTTP handlers (even after a client disconnects), accepted provider requests, and the at-most-four active mail sends drain before SQLite closes. External synchronization persists accepted results and stops before the next provider request/event; incomplete runs retain recovery information and can retry after restart. No new provider pagination requests start during shutdown.
+
+The process has a 40-second default shutdown deadline (`SHADOW_SHUTDOWN_TIMEOUT_MS`, 1,000–120,000 ms). Compose allows 45 seconds. Keep the container/service-manager grace period longer than the configured application deadline. If draining fails or the deadline expires, the process reports a non-sensitive error and exits with status 1 instead of claiming a clean shutdown. SQLite WAL recovery and integration recovery state remain necessary after any forced termination, host crash, or deadline failure. Do not treat a graceful-stop request as proof that every external write was confirmed.
 
 ## Online database backup
 
@@ -74,6 +82,9 @@ node --test server/backup.test.mjs server/mail.test.mjs
 node scripts/backup.mjs --help
 docker compose config --quiet
 docker build --tag shadow-calendar:local .
+npm run smoke:container
 ```
 
-Real temporary SQLite tests cover live WAL snapshots, uncommitted-write isolation, no-overwrite races, stale sidecars, corruption, restore acknowledgement, restored-only token invalidation/automation pausing, preservation of account/calendar/share contents, legacy schemas, malformed automation records, and safe CLI output. Local Docker availability is required for image/runtime verification. The CI workflow runs Node 24 checks, browser tests, a built-SPA smoke test, and an image build, without deployment, registry push, production credentials, or publishing sensitive test artifacts. GitHub Actions do not run until the workflow is committed/pushed by the user. Action setup uses the official [checkout](https://github.com/actions/checkout) and [setup-node](https://github.com/actions/setup-node) actions.
+Container smoke requires a running Docker engine and an already-built image (`-- --image shadow-calendar:ci` selects a different local image). It creates only a randomly named `shadow-smoke-<id>` container and matching labelled test volume. It verifies the non-root process, read-only root filesystem, built HTML/JavaScript and API, account/calendar persistence across a clean SIGTERM stop/start, and a zero exit status. The test uses an ephemeral loopback port, synthetic account/data, disabled mail, and no real provider credentials. It does not read `.env`, mount host paths, or use the application's `shadow-data` volume. Cleanup checks the unique ownership label again and removes only its exact test container/volume; it never prunes Docker resources. Cleanup failures identify the isolated names for operator inspection. The host smoke (`npm run smoke`) remains a faster in-memory SPA/API check, not a replacement for the container test.
+
+Real temporary SQLite tests cover live WAL snapshots, uncommitted-write isolation, no-overwrite races, stale sidecars, corruption, restore acknowledgement, restored-only token invalidation/automation pausing, preservation of account/calendar/share contents, legacy schemas, malformed automation records, and safe CLI output. Shutdown tests cover repeated signals, deadline failures, disconnected active handlers, and interrupted multi-event/page synchronization. The CI workflow runs Node 24 checks, browser tests, built-SPA smoke, an image build, and isolated container smoke without deployment, registry push, production credentials, or publishing sensitive test artifacts. Updated workflows run only after the user commits/pushes them. Action setup uses the official [checkout](https://github.com/actions/checkout) and [setup-node](https://github.com/actions/setup-node) actions.

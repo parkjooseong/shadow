@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { addDays, dayNumberToDate, defaultsFromType, formatDateLabel, formatMinutes, formatTime, segmentLabels, startOfWeek, summarizeEvent } from '../domain/calendar';
+import { addDays, dayNumberToDate, defaultsFromType, formatMinutes, formatTime, segmentLabels, startOfWeek, summarizeEvent } from '../domain/calendar';
 import type { AppState, CalendarEvent, EventType } from '../domain/types';
 import { previewEventConflicts, type PreviewConflict } from '../domain/conflictPreview';
 import { useApp } from './AppContext';
+import { DateNavigator, monthTitle, WeekStrip } from '../features/calendar/DateNavigator';
+import { Icon } from './Icon';
 import { Calendar } from '../features/calendar/Calendar';
+import { HOUR_HEIGHT } from '../features/calendar/layout';
 import { SidePanel } from './SidePanel';
 import { getEventValidationError, getEventTypeValidationError, isAppState } from '../domain/validation';
 import { expandEvents } from '../domain/recurrence';
@@ -17,6 +20,10 @@ import { createInitialState } from '../services/storage';
 import { StorageNotice } from './StorageNotice';
 import { AccountActionPanel, readAccountAction } from '../features/account/AccountSecurity';
 import { CloudSyncNotice } from '../features/account/CloudSyncProvider';
+
+const views = ['month', 'week', 'day'] as const;
+type CalendarView = typeof views[number];
+const viewLabels = { month: '월간', week: '주간', day: '일간' };
 
 interface EventDraft {
   id?: string;
@@ -69,8 +76,7 @@ function useIsNarrow() {
   return isNarrow;
 }
 
-function draftFromEvent(event: CalendarEvent | undefined, eventTypes: EventType[], date: string): EventDraft {
-  const fallback = eventTypes[0];
+function draftFromEvent(event: CalendarEvent | undefined, fallback: EventType, date: string, start = 15 * 60): EventDraft {
   if (event) {
     return {
       id: event.id,
@@ -100,8 +106,8 @@ function draftFromEvent(event: CalendarEvent | undefined, eventTypes: EventType[
     typeId: fallback.id,
     location: '',
     date,
-    startMinute: 15 * 60,
-    endMinute: 16 * 60,
+    startMinute: start,
+    endMinute: Math.min(start + 60, 1440),
     endDate: date,
     allDay: false,
     frequency: 'none',
@@ -150,8 +156,13 @@ export function App() {
   const { state: localState, storageError, storageBlocked, storagePending, undo, redo, canUndo, canRedo } = useApp();
   const isNarrow = useIsNarrow();
   const initialDate = todayInKorea();
-  const [selectedDate, setSelectedDate] = useState(initialDate);
-  const [eventPanel, setEventPanel] = useState<{ event?: CalendarEvent; date: string } | null>(null);
+  const [selectedDate, selectDate] = useState(initialDate);
+  const [miniMonth, setMiniMonth] = useState<string>();
+  const setSelectedDate = (date: string) => {
+    selectDate(date);
+    setMiniMonth(undefined);
+  };
+  const [eventPanel, setEventPanel] = useState<{ event?: CalendarEvent; date: string; start?: number } | null>(null);
   const [showTypes, setShowTypes] = useState(false);
   const [showData, setShowData] = useState(false);
   const [showAccount, setShowAccount] = useState(() => new URLSearchParams(window.location.search).get('integration') === 'connected');
@@ -161,15 +172,21 @@ export function App() {
     window.addEventListener('hashchange', openAction);
     return () => window.removeEventListener('hashchange', openAction);
   }, []);
+  const [collapsed, setCollapsed] = useState(false);
   const [showStats, setShowStats] = useState(false);
-  const [view, setView] = useState<'day' | 'week' | 'month'>(isNarrow ? 'day' : 'week');
+  const [view, setView] = useState<CalendarView>();
+  const [hourScale, setHourScale] = useState(100);
   const [query, setQuery] = useState('');
-  const [typeFilter, setTypeFilter] = useState('');
+  const [filterId, setTypeFilter] = useState('');
+  const activeView = view ?? (isNarrow ? 'day' : 'week');
+  const widerView = views[views.indexOf(activeView) - 1];
+  const closerView = views[views.indexOf(activeView) + 1];
   const [shared, setShared] = useState<{ title: string; state: AppState }>();
   const [shareError, setShareError] = useState('');
   const [shareToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('share'));
   const state = shared?.state ?? (shareToken ? createInitialState() : localState);
   const readOnly = !!shareToken;
+  const typeFilter = state.eventTypes.some((type) => type.id === filterId) ? filterId : '';
   useEffect(() => {
     if (!shareToken) return;
     void api<{ title: string; state: AppState }>(`/api/public/${encodeURIComponent(shareToken)}`).then((result) => {
@@ -179,7 +196,7 @@ export function App() {
     }).catch((cause: Error) => setShareError(cause.message));
   }, [shareToken]);
   const weekDays = useMemo(() => Array.from({ length: 7 }, (_, index) => addDays(startOfWeek(selectedDate), index)), [selectedDate]);
-  const visibleDays = useMemo(() => view === 'month' ? monthDates(selectedDate) : isNarrow || view === 'day' ? [selectedDate] : weekDays, [view, selectedDate, isNarrow, weekDays]);
+  const visibleDays = useMemo(() => activeView === 'month' ? monthDates(selectedDate) : activeView === 'day' ? [selectedDate] : weekDays, [activeView, selectedDate, weekDays]);
   const expansion = useMemo(() => {
     try { return { events: readOnly && !shared ? [] : expandEvents(state.events, visibleDays[0], visibleDays.at(-1)!), error: '' }; }
     catch (cause) { return { events: [], error: cause instanceof Error ? cause.message : '일정을 표시하지 못했습니다.' }; }
@@ -189,95 +206,164 @@ export function App() {
   const selectEvent = (event: CalendarEvent) => { if (!readOnly && !storageBlocked) setEventPanel({ event, date: event.date }); };
 
   const goPrevious = () => {
-    setSelectedDate((date) => view === 'month' ? shiftMonth(date, -1) : addDays(date, isNarrow || view === 'day' ? -1 : -7));
+    setSelectedDate(activeView === 'month' ? shiftMonth(selectedDate, -1) : addDays(selectedDate, activeView === 'day' ? -1 : -7));
   };
   const goNext = () => {
-    setSelectedDate((date) => view === 'month' ? shiftMonth(date, 1) : addDays(date, isNarrow || view === 'day' ? 1 : 7));
+    setSelectedDate(activeView === 'month' ? shiftMonth(selectedDate, 1) : addDays(selectedDate, activeView === 'day' ? 1 : 7));
   };
   const goToday = () => {
     const today = todayInKorea();
     setSelectedDate(today);
   };
 
+  const counts = new Map<string, number>();
+  for (const event of expanded) counts.set(event.typeId, (counts.get(event.typeId) ?? 0) + 1);
+  const newEvent = (date: string, start?: number) => {
+    if (!readOnly && !storageBlocked) setEventPanel({ date, start });
+  };
+  const openDay = (date: string) => {
+    setSelectedDate(date);
+    setView('day');
+  };
+  const typePicker = <label className="select-control filter">
+    <select name="filter" aria-label="유형 필터" value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}>
+      <option value="">전체 유형</option>
+      {state.eventTypes.map((type) => <option key={type.id} value={type.id}>{type.name}</option>)}
+    </select>
+    <Icon name="chevron-down" size={15} />
+  </label>;
+  const sidebarOpen = !isNarrow && !collapsed;
+  const filteredView = Boolean(query.trim() || typeFilter);
+  const clearFilters = () => { setQuery(''); setTypeFilter(''); };
+  const dateRange = activeView === 'week' && weekDays[0].slice(0, 7) !== weekDays[6].slice(0, 7)
+    ? `${monthTitle(weekDays[0])} – ${weekDays[0].slice(0, 4) === weekDays[6].slice(0, 4) ? Number(weekDays[6].slice(5, 7)) + '월' : monthTitle(weekDays[6])}`
+    : monthTitle(selectedDate);
+
   return (
-    <main className="app-shell">
+    <main className={`app-shell${sidebarOpen ? '' : ' compact'}`}>
       <a className="skip-link" href="#calendar">캘린더로 건너뛰기</a>
-      <header className="topbar">
+      <aside className="sidebar" aria-label="캘린더 메뉴">
         <div className="brand-lockup">
-          <span className="brand-mark" aria-hidden="true">S</span>
-          <div>
-            <p className="eyebrow">THE TRUE COST OF TIME</p>
-            <h1>SHADOW</h1>
-          </div>
+          <div className="brand" translate="no"><img src="/shadow.svg" width="32" height="32" alt="" />Shadow</div>
+          {!isNarrow && <button className="icon-button" aria-label={collapsed ? '사이드바 펼치기' : '사이드바 접기'}
+            aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}><Icon name="layout-sidebar" /></button>}
         </div>
-        <div className="topbar-actions">
+        {!readOnly && <button className="button primary new-event" disabled={storageBlocked} aria-label="+ 새 일정" onClick={() => newEvent(selectedDate)}>
+          <Icon name="plus" /><span>새 일정</span>
+        </button>}
+        {sidebarOpen && <DateNavigator month={miniMonth ?? selectedDate} setMonth={setMiniMonth} date={selectedDate} today={initialDate}
+          week={weekDays} weekView={activeView === 'week'} onSelect={setSelectedDate} />}
+        <div className="type-tools">
+          {sidebarOpen && typePicker}
+          {!readOnly && <button className="icon-button" title="일정 유형" onClick={() => setShowTypes(true)}>
+            <Icon name="adjustments-horizontal" /><span className="mobile-label">일정 유형</span>
+          </button>}
+        </div>
+        {sidebarOpen && <div className="type-filters">
+          {state.eventTypes.map((type) => <button key={type.id} aria-pressed={typeFilter === type.id}
+            onClick={() => setTypeFilter(typeFilter === type.id ? '' : type.id)}>
+            <i className="type-dot" style={{ background: type.color }} />
+            <span>{type.name}</span>
+            {typeFilter === type.id ? <Icon name="check" size={16} /> : <small>{counts.get(type.id) ?? 0}</small>}
+          </button>)}
+        </div>}
+        <div className="sidebar-tools">
+          <button className="tool" title="통계" aria-pressed={showStats} onClick={() => setShowStats(!showStats)}><Icon name="chart-bar" /><span>통계</span></button>
           {!readOnly && <>
-            <button className="button ghost" onClick={() => setShowAccount(true)}>계정·연동</button>
-            <button className="button ghost" onClick={() => setShowData(true)}>백업·ICS</button>
-            <button className="button ghost" onClick={() => setShowTypes(true)}>일정 유형</button>
-            <button className="button primary" disabled={storageBlocked} onClick={() => setEventPanel({ date: selectedDate })}>+ 새 일정</button>
+            <button className="tool" title="백업·ICS" onClick={() => setShowData(true)}><Icon name="database-export" /><span>백업·ICS</span></button>
+            <button className="tool" title="계정·연동" onClick={() => setShowAccount(true)}><Icon name="user-circle" /><span>계정·연동</span></button>
           </>}
         </div>
-      </header>
-
-      {shareToken && <div className="notice warning" role="status">{shared ? `${shared.title} · 읽기 전용 공유본` : shareError || '공유 캘린더를 불러오는 중…'} <a href="/">내 캘린더로 돌아가기</a></div>}
-      {!readOnly && <StorageNotice onReload={() => { setEventPanel(null); setShowTypes(false); setShowData(false); setShowAccount(false); }} />}
-      {!readOnly && <CloudSyncNotice />}
-
-      <section className="intro-row">
-        <div>
-          <p className="eyebrow">YOUR TIME HAS A SHADOW</p>
-          <h2>일정의 <em>진짜 가격</em>을 보세요.</h2>
-          <p>준비, 이동, 회복까지. SHADOW는 약속이 주변 시간에 만드는 점유를 보여줍니다.</p>
-        </div>
-        <div className="legend" aria-label="캘린더 범례">
-          <span><i className="legend-core" />일정 본체</span>
-          <span><i className="legend-shadow" />숨은 시간</span>
-          <span><i className="legend-conflict" />충돌</span>
-        </div>
-      </section>
-
+      </aside>
       <section id="calendar" tabIndex={-1} className="calendar-card" aria-label="SHADOW 캘린더">
-        {expansion.error && <p className="notice warning" role="alert">{expansion.error}</p>}
-        <div className="calendar-controls">
-          <label>보기<select value={view} onChange={(event) => setView(event.target.value as typeof view)}><option value="day">일간</option><option value="week">주간</option><option value="month">월간</option></select></label>
-          <label>일정 검색<input type="search" placeholder="제목 또는 장소…" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-          <label>유형 필터<select value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}><option value="">전체 유형</option>{state.eventTypes.map((type) => <option key={type.id} value={type.id}>{type.name}</option>)}</select></label>
-          <button className="button ghost" aria-pressed={showStats} onClick={() => setShowStats(!showStats)}>통계</button>
-          {!readOnly && <><button className="button ghost" disabled={!canUndo} onClick={undo}>실행 취소</button><button className="button ghost" disabled={!canRedo} onClick={redo}>다시 실행</button></>}
-        </div>
-        <div className="calendar-toolbar">
+        <header className="calendar-toolbar">
           <div className="date-navigation">
-            <button className="icon-button" onClick={goPrevious} aria-label={view === 'month' ? '이전 달' : isNarrow || view === 'day' ? '이전 날짜' : '이전 주'}>←</button>
+            <h1 title={dateRange}>{isNarrow && activeView === 'week' && weekDays[0].slice(0, 7) !== weekDays[6].slice(0, 7)
+              ? `${Number(weekDays[0].slice(5, 7))}월 – ${Number(weekDays[6].slice(5, 7))}월`
+              : dateRange}</h1>
             <button className="today-button" onClick={goToday}>오늘</button>
-            <button className="icon-button" onClick={goNext} aria-label={view === 'month' ? '다음 달' : isNarrow || view === 'day' ? '다음 날짜' : '다음 주'}>→</button>
-            <strong>{view === 'month' ? selectedDate.slice(0, 7) : isNarrow || view === 'day' ? formatDateLabel(selectedDate) : `${formatDateLabel(weekDays[0], true)} — ${formatDateLabel(weekDays[6], true)}`}</strong>
+            <button className="icon-button" onClick={goPrevious} aria-label={activeView === 'month' ? '이전 달' : activeView === 'day' ? '이전 날짜' : '이전 주'}><Icon name="chevron-left" /></button>
+            <button className="icon-button" onClick={goNext} aria-label={activeView === 'month' ? '다음 달' : activeView === 'day' ? '다음 날짜' : '다음 주'}><Icon name="chevron-right" /></button>
           </div>
-          <span className="local-note">{readOnly ? '공유된 복사본' : storageError ? '저장 상태를 확인해 주세요.' : storagePending ? '브라우저에 저장 중…' : '브라우저에 저장 · 계정 메뉴에서 서버 동기화'}</span>
-        </div>
+          <div className="calendar-controls">
+            {!readOnly && <div className="history">
+              <button className="icon-button" aria-label="실행 취소" title="실행 취소" disabled={!canUndo} onClick={undo}><Icon name="arrow-back-up" /></button>
+              <button className="icon-button" aria-label="다시 실행" title="다시 실행" disabled={!canRedo} onClick={redo}><Icon name="arrow-forward-up" /></button>
+            </div>}
+            <label className="search-field">
+              <Icon name="search" size={17} />
+              <input type="search" aria-label="일정 검색" name="search" autoComplete="off" placeholder="일정 검색…" value={query} onChange={(event) => setQuery(event.target.value)} />
+            </label>
+            {!sidebarOpen && typePicker}
+          </div>
+          <div className="view-zoom" role="group" aria-label="캘린더 표시 범위">
+            <button className="icon-button" disabled={!widerView} aria-label="캘린더 축소"
+              title={widerView ? `축소 · ${viewLabels[widerView]}으로 전환` : '가장 넓은 범위입니다'}
+              onClick={() => setView(widerView)}><Icon name="minus" size={17} /></button>
+            <label className="select-control view">
+              <select name="view" aria-label="보기" value={activeView} onChange={(event) => setView(event.target.value as CalendarView)}>
+                {views.map((value) => <option value={value} key={value}>{viewLabels[value]}</option>)}
+              </select>
+              <Icon name="chevron-down" size={15} />
+            </label>
+            <button className="icon-button" disabled={!closerView} aria-label="캘린더 확대"
+              title={closerView ? `확대 · ${viewLabels[closerView]}으로 전환` : '가장 자세한 범위입니다'}
+              onClick={() => setView(closerView)}><Icon name="plus" size={17} /></button>
+          </div>
+        </header>
+        {shareToken && <div className="notice warning" role="status">{shared ? `${shared.title} · 읽기 전용 공유본` : shareError || '공유 캘린더를 불러오는 중…'} <a href="/">내 캘린더로 돌아가기</a></div>}
+        {!readOnly && <StorageNotice onReload={() => { setEventPanel(null); setShowTypes(false); setShowData(false); setShowAccount(false); }} />}
+        {!readOnly && <CloudSyncNotice />}
+
+        {expansion.error && <p className="notice warning" role="alert">{expansion.error}</p>}
         {showStats && <Statistics days={visibleDays} events={filtered} types={state.eventTypes} />}
-        {view === 'month' ? <MonthCalendar date={selectedDate} events={filtered} eventTypes={state.eventTypes} readOnly={readOnly} onSelect={selectEvent} onDay={(date) => { setSelectedDate(date); setView('day'); }} /> : <Calendar
+        {activeView === 'day' && <WeekStrip date={selectedDate} today={initialDate} week={weekDays} onSelect={setSelectedDate} />}
+        {activeView === 'month' ? <MonthCalendar date={selectedDate} today={initialDate} events={filtered} eventTypes={state.eventTypes} readOnly={readOnly} onSelect={selectEvent} onDay={openDay} /> : <Calendar
           days={visibleDays}
+          hourHeight={HOUR_HEIGHT * hourScale / 100}
+          onDay={openDay}
           events={readOnly && !shared ? [] : filtered}
           conflictEvents={state.events}
           readOnly={readOnly}
           eventTypes={state.eventTypes}
           onSelect={selectEvent}
-          onCreate={(date) => { if (!readOnly && !storageBlocked) setEventPanel({ date }); }}
+          onCreate={newEvent}
+          selectedDate={selectedDate}
+          onClearFilters={filteredView ? clearFilters : undefined}
         />}
+        <footer className="calendar-footer">
+          <div className="legend" role="group" aria-label="캘린더 범례">
+            <span><i className="legend-core" />일정</span>
+            <span><i className="legend-shadow" />준비·이동·회복</span>
+            <span><i className="legend-conflict" />충돌</span>
+          </div>
+          {activeView !== 'month' && <label className="select-control hour-scale">
+            <span>시간 간격</span>
+            <select aria-label="시간표 간격" title="시간표 간격" value={hourScale} onChange={(event) => setHourScale(Number(event.target.value))}>
+              {[50, 75, 100, 125, 150, 200].map((value) => <option key={value} value={value}>{value}%</option>)}
+            </select>
+            <Icon name="chevron-down" size={14} />
+          </label>}
+          {readOnly ? '읽기 전용' : <>
+            <button className="save-status" popoverTarget="storage-info">
+              <Icon name={storageError ? 'alert-triangle' : 'circle-check'} size={17} />
+              <span>{storageError ? '저장 확인 필요' : storagePending ? '저장 중…' : '브라우저에 저장됨'}</span>
+            </button>
+            <div id="storage-info" popover="auto">
+              <strong>이 브라우저에 저장되는 정보</strong>
+              <p>일정과 장소, 비용은 로그아웃해도 이 기기에 남습니다. 공용 기기에서 민감한 정보를 입력할 때 주의하세요.</p>
+              <p>브라우저 데이터를 지우면 로컬 일정도 사라집니다. 중요한 일정은 백업·ICS에서 내려받으세요.</p>
+            </div>
+            <NotificationSettings events={state.events} />
+          </>}
+        </footer>
       </section>
 
-      <footer className="privacy-note">
-        <span>기본은 로컬 저장이며 서버·외부 동기화와 공유는 직접 선택할 때 실행됩니다.</span>
-        <span>공유 기기에서는 로그아웃 후 로컬 데이터도 확인해 주세요.</span>
-      </footer>
-
-      {eventPanel && <EventPanel initialEvent={eventPanel.event} date={eventPanel.date} onSaved={setSelectedDate} onClose={() => setEventPanel(null)} />}
+      {eventPanel && <EventPanel initialEvent={eventPanel.event} date={eventPanel.date} start={eventPanel.start} typeId={typeFilter} onSaved={setSelectedDate} onClose={() => setEventPanel(null)} />}
       {showTypes && <EventTypesPanel onClose={() => setShowTypes(false)} />}
       {showData && <DataPanel onClose={() => setShowData(false)} />}
       {showAccount && !accountAction && <AccountPanel onClose={() => setShowAccount(false)} />}
       {accountAction && <AccountActionPanel action={accountAction} onClose={() => { setAccountAction(null); setShowAccount(false); }} />}
-      {!readOnly && <NotificationSettings events={state.events} />}
     </main>
   );
 }
@@ -297,10 +383,10 @@ function firstInvalidField(form: HTMLFormElement): FormError | undefined {
   }
 }
 
-function EventPanel({ initialEvent, date, onSaved, onClose }: { initialEvent?: CalendarEvent; date: string; onSaved: (date: string) => void; onClose: () => void }) {
+function EventPanel({ initialEvent, date, start, typeId, onSaved, onClose }: { initialEvent?: CalendarEvent; date: string; start?: number; typeId: string; onSaved: (date: string) => void; onClose: () => void }) {
   const { state, dispatch } = useApp();
   const [editingEvent, setEditingEvent] = useState(initialEvent);
-  const [draft, setDraft] = useState(() => draftFromEvent(initialEvent, state.eventTypes, date));
+  const [draft, setDraft] = useState(() => draftFromEvent(initialEvent, state.eventTypes.find((type) => type.id === typeId) ?? state.eventTypes[0], date, start));
   const [error, setError] = useState<FormError>();
   const candidate = useMemo(() => eventFromDraft(draft, editingEvent), [draft, editingEvent]);
   const validationError = getEventValidationError(candidate, state.eventTypes);
@@ -339,23 +425,23 @@ function EventPanel({ initialEvent, date, onSaved, onClose }: { initialEvent?: C
 
   return <SidePanel titleId="event-panel-title" onClose={onClose}>
     <div className="panel-header">
-      <div><p className="eyebrow">{initialEvent ? 'EDIT SHADOW' : 'NEW SHADOW'}</p><h2 id="event-panel-title">{initialEvent ? '일정 편집' : '새 일정'}</h2></div>
-      <button className="icon-button" onClick={onClose} aria-label="일정 패널 닫기">×</button>
+      <div><h2 id="event-panel-title">{initialEvent ? '일정 편집' : '새 일정'}</h2></div>
+      <button className="icon-button" onClick={onClose} aria-label="일정 패널 닫기"><Icon name="x" /></button>
     </div>
     <form noValidate autoComplete="off" onSubmit={submit} onChange={() => setError(undefined)} className="event-form">
-      {series && <label>반복 일정 변경 범위<select aria-label="반복 일정 변경 범위" value={editingEvent?.sourceId ? 'occurrence' : 'series'} onChange={(event) => { const next = event.target.value === 'series' ? series : initialEvent; setEditingEvent(next); setDraft(draftFromEvent(next, state.eventTypes, date)); }}><option value="occurrence">이번 일정만</option><option value="series">전체 반복 일정</option></select></label>}
+      {series && <label>반복 일정 변경 범위<select aria-label="반복 일정 변경 범위" value={editingEvent?.sourceId ? 'occurrence' : 'series'} onChange={(event) => { const next = event.target.value === 'series' ? series : initialEvent; setEditingEvent(next); setDraft(draftFromEvent(next, state.eventTypes[0], date)); }}><option value="occurrence">이번 일정만</option><option value="series">전체 반복 일정</option></select></label>}
       <label>일정 제목<input name="title" required {...fieldError('title')} value={draft.title} maxLength={80} onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))} placeholder="예: 병원 진료…" /></label>
-      <label>일정 유형<select name="typeId" value={draft.typeId} onChange={(event) => setType(event.target.value)}>{state.eventTypes.map((type) => <option key={type.id} value={type.id}>{type.name}</option>)}</select></label>
-      <label>장소 <span className="optional">선택</span><input name="location" maxLength={200} value={draft.location} onChange={(event) => setDraft((current) => ({ ...current, location: event.target.value }))} placeholder="예: 강남세브란스…" /></label>
+      <div className="field-grid"><label>일정 유형<select name="typeId" value={draft.typeId} onChange={(event) => setType(event.target.value)}>{state.eventTypes.map((type) => <option key={type.id} value={type.id}>{type.name}</option>)}</select></label>
+      <label>장소 <span className="optional">선택</span><input name="location" maxLength={200} value={draft.location} onChange={(event) => setDraft((current) => ({ ...current, location: event.target.value }))} placeholder="예: 강남세브란스…" /></label></div>
       <div className="field-row">
         <label>날짜<input name="date" required type="date" min="1900-01-01" max="9999-12-31" {...fieldError('date')} value={draft.date} onChange={(event) => setDraft((current) => ({ ...current, date: event.target.value, endDate: current.endDate === current.date ? event.target.value : current.endDate }))} /></label>
         <label>시작<input name="startMinute" required type="time" step="60" disabled={draft.allDay} {...fieldError('startMinute')} value={Number.isFinite(draft.startMinute) ? toTimeInput(draft.startMinute) : ''} onChange={(event) => setDraft((current) => ({ ...current, startMinute: fromTimeInput(event.target.value) }))} /></label>
         <label>종료<input name="endMinute" required type="time" step="60" disabled={draft.allDay || draft.endMinute === 1440} {...fieldError('endMinute')} value={draft.endMinute === 1440 ? '00:00' : Number.isFinite(draft.endMinute) ? toTimeInput(draft.endMinute) : ''} onChange={(event) => setDraft((current) => ({ ...current, endMinute: fromTimeInput(event.target.value) }))} /></label>
       </div>
       <label>종료 날짜<input name="endDate" required type="date" min={draft.date} max="9999-12-31" value={draft.endDate} {...fieldError('endDate')} onChange={(event) => setDraft((current) => ({ ...current, endDate: event.target.value }))} /></label>
-      <label className="checkbox-label"><input type="checkbox" checked={draft.allDay} onChange={(event) => setDraft((current) => ({ ...current, allDay: event.target.checked }))} />종일 일정</label>
-      {!draft.allDay && <label className="checkbox-label"><input type="checkbox" checked={draft.endMinute === 1440} onChange={(event) => setDraft((current) => ({ ...current, endMinute: event.target.checked ? 1440 : Math.min(current.startMinute + 60, 1439) }))} />자정에 종료 (24:00)</label>}
-      {!editingEvent?.sourceId && <fieldset><legend>반복</legend><label>반복 주기<select value={draft.frequency} onChange={(event) => setDraft((current) => ({ ...current, frequency: event.target.value as EventDraft['frequency'] }))}><option value="none">반복 안 함</option><option value="daily">매일</option><option value="weekly">매주</option><option value="monthly">매월</option></select></label>{draft.frequency !== 'none' && <div className="field-row"><label>반복 간격<input name="interval" type="number" required min="1" max="365" value={Number.isFinite(draft.interval) ? draft.interval : ''} onChange={(event) => setNumber('interval', event.target.value)} {...fieldError('interval')} /></label><label>반복 종료일<input name="until" type="date" required min={draft.date} max={addDays(draft.date || date, 1830)} value={draft.until} onChange={(event) => setDraft((current) => ({ ...current, until: event.target.value }))} {...fieldError('until')} /></label></div>}<small>월 반복은 같은 날짜에 생성되며 해당 날짜가 없는 달은 건너뜁니다.</small></fieldset>}
+      <div className="check-row"><label className="checkbox-label"><input type="checkbox" checked={draft.allDay} onChange={(event) => setDraft((current) => ({ ...current, allDay: event.target.checked }))} />종일 일정</label>
+      {!draft.allDay && <label className="checkbox-label"><input type="checkbox" checked={draft.endMinute === 1440} onChange={(event) => setDraft((current) => ({ ...current, endMinute: event.target.checked ? 1440 : Math.min(current.startMinute + 60, 1439) }))} />자정에 종료 (24:00)</label>}</div>
+      {!editingEvent?.sourceId && <fieldset className="recurrence"><label>반복 주기<select value={draft.frequency} onChange={(event) => setDraft((current) => ({ ...current, frequency: event.target.value as EventDraft['frequency'] }))}><option value="none">반복 안 함</option><option value="daily">매일</option><option value="weekly">매주</option><option value="monthly">매월</option></select></label>{draft.frequency !== 'none' && <div className="field-row"><label>반복 간격<input name="interval" type="number" required min="1" max="365" value={Number.isFinite(draft.interval) ? draft.interval : ''} onChange={(event) => setNumber('interval', event.target.value)} {...fieldError('interval')} /></label><label>반복 종료일<input name="until" type="date" required min={draft.date} max={addDays(draft.date || date, 1830)} value={draft.until} onChange={(event) => setDraft((current) => ({ ...current, until: event.target.value }))} {...fieldError('until')} /></label></div>}{draft.frequency === 'monthly' && <small>같은 날짜가 없는 달은 건너뜁니다.</small>}</fieldset>}
       <fieldset><legend>시간의 그림자</legend><div className="field-grid">
         {([
           ['preparationMinutes', '준비'], ['outboundTravelMinutes', '출발 이동'],
@@ -366,12 +452,24 @@ function EventPanel({ initialEvent, date, onSaved, onClose }: { initialEvent?: C
         <NumberField name="transportWon" label="교통비" value={draft.transportWon} onChange={(value) => setNumber('transportWon', value)} unit="원" error={error?.field === 'transportWon' ? 'event-form-error' : undefined} />
         <NumberField name="mealWon" label="식비" value={draft.mealWon} onChange={(value) => setNumber('mealWon', value)} unit="원" error={error?.field === 'mealWon' ? 'event-form-error' : undefined} />
       </div></fieldset>
-      {summary ? <div className="actual-price"><span>이 약속의 실제 가격</span><strong>시간 {formatMinutes(summary.totalMinutes)} <i aria-hidden="true" /> {formatWon(summary.totalCostWon)}</strong><small>일정 {formatMinutes(summary.coreMinutes)} + 그림자 {formatMinutes(summary.shadowMinutes)}</small></div> : <p className="panel-description">제목과 올바른 시간을 입력하면 실제 시간과 비용이 표시됩니다.</p>}
       {conflictPreview && !conflictPreview.error && candidate.recurrence && <p className="panel-description">반복 종료일까지 {conflictPreview.occurrenceCount}회차의 충돌을 확인합니다.</p>}
-      {!!conflictPreview?.conflicts.length && <div className="form-conflicts" role="status"><strong>이 일정의 그림자가 겹칩니다.</strong>{conflictPreview.conflicts.map((conflict, index) => <span key={index}>{getConflictMessage(conflict)}</span>)}{conflictPreview.truncated && <span>추가 충돌이 있습니다. 처음 {conflictPreview.conflicts.length}개 구간만 표시합니다. 반복 기간을 줄여 상세 내용을 확인해 주세요.</span>}</div>}
+      {!!conflictPreview?.conflicts.length && <div className="form-conflicts" role="status" tabIndex={-1}><strong>이 일정의 그림자가 겹칩니다.</strong>{conflictPreview.conflicts.map((conflict, index) => <span key={index}>{getConflictMessage(conflict)}</span>)}{conflictPreview.truncated && <span>추가 충돌이 있습니다. 처음 {conflictPreview.conflicts.length}개 구간만 표시합니다. 반복 기간을 줄여 상세 내용을 확인해 주세요.</span>}</div>}
       {conflictPreview?.error && <p className="form-error" role="status">충돌 미리보기: {conflictPreview.error} 충돌 확인을 완료하지 못했습니다. 일정 저장은 가능합니다.</p>}
-      {error && <p id="event-form-error" className="form-error" role="alert">{error.message}</p>}
-      <div className="form-actions">{initialEvent && <button type="button" className="button danger" onClick={remove}>삭제</button>}<span /><button type="button" className="button ghost" onClick={onClose}>취소</button><button type="submit" className="button primary">{initialEvent ? '변경 저장' : '일정 만들기'}</button></div>
+      <div className="form-actions">
+        {error && <p id="event-form-error" className="form-error" role="alert">{error.message}</p>}
+        {summary && <div className="actual-price">
+          <strong>총 소요 시간 {formatMinutes(summary.totalMinutes)}</strong>
+          <strong>{formatWon(summary.totalCostWon)}</strong>
+          <small>일정 {formatMinutes(summary.coreMinutes)} + 그림자 {formatMinutes(summary.shadowMinutes)}</small>
+          {!!conflictPreview?.conflicts.length && <button type="button" className="conflict-link" onClick={(event) => {
+            event.currentTarget.form?.querySelector<HTMLElement>('.form-conflicts')?.focus();
+          }}><Icon name="alert-triangle" size={15} />겹치는 시간 확인</button>}
+        </div>}
+        {initialEvent && <button type="button" className="button danger" onClick={remove}>삭제</button>}
+        <span />
+        <button type="button" className="button ghost" onClick={onClose}>취소</button>
+        <button type="submit" className="button primary">{initialEvent ? '변경 저장' : '일정 만들기'}</button>
+      </div>
     </form>
   </SidePanel>;
 }
@@ -421,7 +519,7 @@ function EventTypesPanel({ onClose }: { onClose: () => void }) {
   const updateNumber = (key: keyof EventType, value: string) => setDraft((current) => current ? ({ ...current, [key]: value === '' ? NaN : Number(value) }) : current);
 
   return <SidePanel titleId="types-panel-title" className="type-panel" onClose={onClose}>
-    <div className="panel-header"><div><p className="eyebrow">DEFAULT SHADOWS</p><h2 id="types-panel-title">일정 유형</h2></div><button className="icon-button" onClick={onClose} aria-label="일정 유형 패널 닫기">×</button></div>
+    <div className="panel-header"><div><h2 id="types-panel-title">일정 유형</h2></div><button className="icon-button" onClick={onClose} aria-label="일정 유형 패널 닫기"><Icon name="x" /></button></div>
     <p className="panel-description">유형의 값은 새 일정의 기본 그림자가 됩니다. 기존 일정의 시간과 비용은 바뀌지 않습니다.</p>
     <div className="type-list">{state.eventTypes.map((eventType) => <article className="type-card" key={eventType.id}><span aria-hidden="true" className="type-dot" style={{ backgroundColor: eventType.color }} /><div><strong>{eventType.name}</strong><small>준비 {eventType.preparationMinutes} · 편도 이동 {eventType.travelMinutes} · 회복 {eventType.recoveryMinutes}분</small></div><button disabled={storageBlocked} className="text-button" onClick={() => startEdit(eventType)}>편집</button><button disabled={storageBlocked} className="text-button danger-text" onClick={() => remove(eventType)}>삭제</button></article>)}</div>
     <button disabled={storageBlocked} className="button ghost wide" onClick={() => startEdit()}>+ 새 유형</button>

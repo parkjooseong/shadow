@@ -19,7 +19,7 @@ export function Statistics({ days, events, types }: { days: string[]; events: Ca
   });
   const sum = (key: 'core' | 'shadow' | 'cost') => totals.reduce((total, row) => total + row[key], 0);
   return <section className="statistics" aria-label="시간과 비용 통계">
-    <h3>선택한 기간의 진짜 가격</h3>
+    <h2>시간과 비용</h2>
     <div className="stat-cards"><p>일정 본체<strong>{formatMinutes(sum('core'))}</strong></p><p>숨은 시간<strong>{formatMinutes(sum('shadow'))}</strong></p><p>총 예상 비용<strong>{sum('cost').toLocaleString('ko-KR')}원</strong></p></div>
     <p className="panel-description">시간은 기간 내 겹치는 부분만, 비용은 시작일 기준입니다. 겹친 일정은 각각 합산합니다.</p>
     <div className="table-scroll"><table><thead><tr><th>유형</th><th>일정 수</th><th>점유 시간</th><th>비용</th></tr></thead><tbody>
